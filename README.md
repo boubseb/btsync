@@ -41,6 +41,7 @@ btsync status          # état du service et des sorties
 btsync outputs         # sorties disponibles
 btsync enable|disable SORTIE
 btsync offset SORTIE MS
+btsync codec SORTIE CODEC  # Bluetooth : SBC, SBC-XQ, AAC… selon l'appareil
 btsync keepalive on|off
 btsync le auto|force|off
 btsync calibrate [--apply]

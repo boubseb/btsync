@@ -330,6 +330,75 @@ pub struct OutputStatus {
     pub applied_delay_ms: Option<f64>,
     pub node_state: Option<String>,
     pub pid: Option<u32>,
+    /// Bluetooth : codecs A2DP proposés par l'appareil (un profil PipeWire chacun).
+    #[serde(default)]
+    pub codecs: Vec<CodecChoice>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Default, Clone)]
+pub struct CodecChoice {
+    /// Profil PipeWire (ex. « a2dp-sink-sbc_xq »).
+    pub profile: String,
+    /// Nom lisible du codec (ex. « SBC-XQ »).
+    pub codec: String,
+    pub active: bool,
+}
+
+/// Carte PipeWire d'une sortie Bluetooth, d'après son sink « bluez_output.AA:BB:… ».
+fn bt_card<'a>(dump: &'a serde_json::Value, sink: &str) -> Option<&'a serde_json::Value> {
+    let addr = sink.strip_prefix("bluez_output.")?.split('.').next()?;
+    let card_name = format!("bluez_card.{}", addr.replace(':', "_"));
+    dump.as_array()?.iter().find(|o| o.pointer("/info/props/device.name").and_then(|v| v.as_str()) == Some(card_name.as_str()))
+}
+
+/// Codecs A2DP disponibles : profils « a2dp-sink* » dont la description finit par « codec X ».
+pub fn bt_codecs(dump: &serde_json::Value, sink: &str) -> Vec<CodecChoice> {
+    let Some(card) = bt_card(dump, sink) else { return Vec::new() };
+    let active = card.pointer("/info/params/Profile/0/name").and_then(|v| v.as_str()).unwrap_or("");
+    card.pointer("/info/params/EnumProfile")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let name = p.get("name")?.as_str()?;
+            if !name.starts_with("a2dp-sink") || p.get("available").and_then(|a| a.as_str()) == Some("no") {
+                return None;
+            }
+            let desc = p.get("description").and_then(|v| v.as_str()).unwrap_or(name);
+            let codec = desc.rsplit_once("codec ").map(|(_, c)| c.trim_end_matches(')').trim().to_string()).unwrap_or_else(|| name.to_string());
+            Some(CodecChoice { profile: name.to_string(), codec, active: name == active })
+        })
+        .collect()
+}
+
+/// `btsync codec SORTIE CODEC` : bascule l'appareil Bluetooth sur ce codec (profil A2DP).
+/// WirePlumber retient le profil choisi pour les prochaines connexions.
+pub fn set_codec(wanted: &str, codec: &str) -> Result<String, String> {
+    let dump = pw_dump().ok_or("pw-dump indisponible")?;
+    let (cands, _) = current_candidates()?;
+    let cand = pick(cands, wanted)?;
+    let sink = cand.sink.clone().filter(|s| s.starts_with("bluez_output.")).ok_or(format!("{} : pas une sortie Bluetooth connectée", cand.label))?;
+    let choices = bt_codecs(&dump, &sink);
+    let want = codec.to_lowercase();
+    let choice = choices
+        .iter()
+        .find(|c| c.profile == codec || c.codec.to_lowercase() == want)
+        .ok_or(format!("codec « {codec} » indisponible ; possibles : {}", choices.iter().map(|c| c.codec.as_str()).collect::<Vec<_>>().join(", ")))?;
+    let card = bt_card(&dump, &sink).ok_or("carte Bluetooth introuvable")?;
+    let id = card["id"].as_u64().ok_or("carte Bluetooth sans id")?;
+    let index = card
+        .pointer("/info/params/EnumProfile")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .find(|p| p.get("name").and_then(|v| v.as_str()) == Some(choice.profile.as_str()))
+        .and_then(|p| p.get("index")?.as_u64())
+        .ok_or("profil introuvable")?;
+    let ok = Command::new("wpctl").args(["set-profile", &id.to_string(), &index.to_string()]).status().is_ok_and(|s| s.success());
+    if !ok {
+        return Err(format!("{} : bascule vers {} impossible (wpctl)", cand.label, choice.codec));
+    }
+    Ok(format!("{} : codec {}", cand.label, choice.codec))
 }
 
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]
@@ -706,6 +775,7 @@ impl Daemon {
                 enabled: c.enabled,
                 codec: c.codec.clone(),
                 sink: c.sink.clone(),
+                codecs: c.sink.as_deref().map(|sk| bt_codecs(&dump, sk)).unwrap_or_default(),
                 offset_ms: cfg.offsets.get(&c.key).copied().unwrap_or(0.0),
                 delay_report_ms: c.delay_report_ms,
                 le_delay_ms: c.le_delay_ms,
@@ -771,7 +841,9 @@ impl Daemon {
             // Maintien actif voulu mais pas encore de vraie lecture depuis la connexion : le nœud
             // n'est créé que quand une application joue, sinon le reste du groupe (maintenu actif)
             // l'entraînerait et la sortie recevrait du silence dès sa connexion (Buds muets).
-            if cfg.keep_alive && !ka && !playing {
+            // Exception : une calibration en cours (sink « btsync.calib ») a besoin des nœuds
+            // tout de suite, avant de jouer quoi que ce soit.
+            if cfg.keep_alive && !ka && !playing && !nodes.contains_key("btsync.calib") {
                 continue;
             }
             self.deferred.remove(label);

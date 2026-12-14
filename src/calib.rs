@@ -408,9 +408,30 @@ fn node_names(dump: &serde_json::Value) -> Vec<(String, serde_json::Value)> {
 /// Micro interne : première source ALSA (jamais la source Bluetooth, qui ferait basculer le
 /// casque en HFP).
 fn internal_mic(dump: &serde_json::Value) -> Option<String> {
-    node_names(dump).into_iter().find_map(|(name, p)| {
-        (p.get("media.class")?.as_str()? == "Audio/Source" && p.get("device.api")?.as_str()? == "alsa").then_some(name)
-    })
+    let alsa: Vec<(String, serde_json::Value)> = node_names(dump)
+        .into_iter()
+        .filter(|(_, p)| {
+            p.get("media.class").and_then(|v| v.as_str()) == Some("Audio/Source")
+                && p.get("device.api").and_then(|v| v.as_str()) == Some("alsa")
+        })
+        .collect();
+    // Micro de la carte son du PC (intégré ou jack) d'abord, plutôt que celui d'un casque USB :
+    // collé au haut-parleur du casque, il entend mal les autres sorties.
+    let builtin = alsa.iter().find(|(_, p)| p.get("device.bus").and_then(|v| v.as_str()) != Some("usb"));
+    builtin.or(alsa.first()).map(|(n, _)| n.clone())
+}
+
+/// Micro choisi (`--mic`) : une source audio existante, jamais un micro Bluetooth (le casque
+/// basculerait en HFP et sa latence ne serait plus celle de la lecture normale).
+fn check_mic(dump: &serde_json::Value, name: &str) -> Result<String, String> {
+    let (_, p) = node_names(dump)
+        .into_iter()
+        .find(|(n, p)| n == name && p.get("media.class").and_then(|v| v.as_str()) == Some("Audio/Source"))
+        .ok_or(format!("micro « {name} » introuvable (voir pw-dump, media.class = Audio/Source)"))?;
+    if p.get("device.api").and_then(|v| v.as_str()) == Some("bluez5") || name.starts_with("bluez_") {
+        return Err(format!("« {name} » est un micro Bluetooth : il ferait passer le casque en mode appel (HFP)"));
+    }
+    Ok(name.to_string())
 }
 
 fn bt_profiles(dump: &serde_json::Value) -> Vec<(String, String)> {
@@ -420,11 +441,14 @@ fn bt_profiles(dump: &serde_json::Value) -> Vec<(String, String)> {
         .collect()
 }
 
-pub fn run(apply: bool, reference: Option<String>, warmup_s: f64, reps: Option<usize>, force: bool) -> Result<(), String> {
+pub fn run(apply: bool, reference: Option<String>, mic: Option<String>, warmup_s: f64, reps: Option<usize>, force: bool) -> Result<(), String> {
     // 1. Sorties du groupe, d'après le démon
     let text = std::fs::read_to_string(daemon::status_path()).map_err(|_| "btsyncd ne tourne pas : lancez `btsync daemon`".to_string())?;
     let status: daemon::Status = serde_json::from_str(&text).map_err(|e| format!("état illisible : {e}"))?;
-    let outs: Vec<daemon::OutputStatus> = status.outputs.into_iter().filter(|o| o.enabled && o.delay_ms.is_some()).collect();
+    // Sorties activées et branchées. Pas besoin qu'elles aient déjà un nœud ou un délai : le
+    // sink de calibration compte comme une lecture, le démon crée leurs nœuds pendant le
+    // préchauffage (utile quand les liaisons maintenues attendent une première lecture).
+    let outs: Vec<daemon::OutputStatus> = status.outputs.into_iter().filter(|o| o.enabled && o.sink.is_some()).collect();
     if outs.len() < 2 {
         return Err(format!("il faut au moins 2 sorties dans le groupe (actuellement {})", outs.len()));
     }
@@ -450,7 +474,10 @@ pub fn run(apply: bool, reference: Option<String>, warmup_s: f64, reps: Option<u
     };
 
     let dump = pw_dump()?;
-    let mic = internal_mic(&dump).ok_or("aucun micro interne (source ALSA) trouvé")?;
+    let mic = match mic {
+        Some(m) => check_mic(&dump, &m)?,
+        None => internal_mic(&dump).ok_or("aucun micro interne (source ALSA) trouvé")?,
+    };
     let profiles_before = bt_profiles(&dump);
     let mut plan = Plan::new(outs.len(), warmup_s);
     if let Some(r) = reps {
@@ -486,7 +513,8 @@ pub fn run(apply: bool, reference: Option<String>, warmup_s: f64, reps: Option<u
             if names.iter().any(|n| n == "btsync.calib") && linked >= outs.len() {
                 break;
             }
-            if t.elapsed() > Duration::from_secs(5) {
+            // Le démon peut devoir créer les nœuds de retard (un ou deux tours de boucle).
+            if t.elapsed() > Duration::from_secs(15) {
                 return Err("le sink de calibration ne s'est pas relié aux sorties".into());
             }
             std::thread::sleep(Duration::from_millis(200));

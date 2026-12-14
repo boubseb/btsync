@@ -108,6 +108,27 @@ function clickStayOpen(item, fn) {
     return item;
 }
 
+/**
+ * Clic droit sur une ligne : fait apparaître (ou disparaître) le bouton « Masquer » de cette
+ * ligne, au lieu d'activer la ligne. Un vrai menu contextuel dans les Paramètres rapides se
+ * disputerait la souris avec eux.
+ */
+function revealOnRightClick(item, button) {
+    item.connect('captured-event', (_a, ev) => {
+        const type = ev.type();
+        if ((type === Clutter.EventType.BUTTON_PRESS || type === Clutter.EventType.BUTTON_RELEASE) &&
+            ev.get_button() === Clutter.BUTTON_SECONDARY) {
+            if (type === Clutter.EventType.BUTTON_RELEASE) {
+                button.visible = !button.visible;
+                if (button.visible)
+                    button.grab_key_focus();
+            }
+            return Clutter.EVENT_STOP;
+        }
+        return Clutter.EVENT_PROPAGATE;
+    });
+}
+
 function fmtMs(v) {
     return v === null || v === undefined ? '–' : `${Math.round(v)} ms`;
 }
@@ -134,7 +155,7 @@ class BtsyncToggle extends QuickMenuToggle {
             iconName: ICON,
             toggleMode: false,
         });
-        this.menu.setHeader(ICON, 'btsync', 'Toutes les sorties en même temps');
+        this.menu.setHeader(ICON, 'btsync');
 
         this._mixer = Volume.getMixerControl();
         this._mixerIds = [
@@ -157,27 +178,28 @@ class BtsyncToggle extends QuickMenuToggle {
         this.menu.addMenuItem(this._outputs);
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        // LE Audio : affiché seulement si le PC le gère. Activé = mode auto (LE Audio pour les
+        // écouteurs qui le gèrent, classique pour les autres) ; désactivé = Bluetooth classique.
+        this._le = stayOpen(new PopupMenu.PopupSwitchMenuItem('LE Audio', true));
+        this._le.connect('toggled', (_i, on) => {
+            const mode = on ? 'auto' : 'off';
+            this._hold('le', mode);
+            this._command(['le', mode]);
+        });
+        this.menu.addMenuItem(this._le);
+
+        // Options (roue crantée) : réglages moins fréquents et sorties masquées.
+        this._options = new PopupMenu.PopupSubMenuMenuItem('Options', true);
+        this._options.icon.icon_name = 'emblem-system-symbolic';
+        this.menu.addMenuItem(this._options);
+
         this._keepAlive = stayOpen(new PopupMenu.PopupSwitchMenuItem('Liaisons toujours actives', false));
         this._keepAlive.connect('toggled', (_i, on) => {
             this._hold('keepalive', on);
             this._command(['keepalive', on ? 'on' : 'off']);
         });
-        this.menu.addMenuItem(this._keepAlive);
-
-        // LE Audio : auto / forcé / désactivé. « Forcé » n'est proposé que si le PC le permet.
-        this._le = new PopupMenu.PopupSubMenuMenuItem('LE Audio : auto');
-        this._leItems = {};
-        for (const [mode, text] of [['auto', 'Automatique (si PC et écouteurs le gèrent)'],
-            ['force', 'Forcé (LE Audio uniquement)'], ['off', 'Désactivé (Bluetooth classique)']]) {
-            const it = clickStayOpen(new PopupMenu.PopupMenuItem(text), () => {
-                this._hold('le', mode);
-                this._command(['le', mode]);
-                this._sync();
-            });
-            this._le.menu.addMenuItem(it);
-            this._leItems[mode] = it;
-        }
-        this.menu.addMenuItem(this._le);
+        this._options.menu.addMenuItem(this._keepAlive);
 
         this._manual = stayOpen(new PopupMenu.PopupSwitchMenuItem('Réglage manuel du décalage', !!this._prefs.manual_offset));
         this._manual.connect('toggled', (_i, on) => {
@@ -186,11 +208,19 @@ class BtsyncToggle extends QuickMenuToggle {
             this._outputsSig = null;
             this._sync();
         });
-        this.menu.addMenuItem(this._manual);
+        this._options.menu.addMenuItem(this._manual);
 
         this._calibrate = new PopupMenu.PopupImageMenuItem('Recalibrer…', 'audio-input-microphone-symbolic');
         this._calibrate.connect('activate', () => this._askCalibration());
-        this.menu.addMenuItem(this._calibrate);
+        this._options.menu.addMenuItem(this._calibrate);
+
+        // Codec de chaque sortie Bluetooth connectée (un profil A2DP par codec).
+        this._codecSection = new PopupMenu.PopupMenuSection();
+        this._options.menu.addMenuItem(this._codecSection);
+
+        // Sorties masquées : cliquer sur l'une d'elles la réaffiche dans la liste.
+        this._hiddenSection = new PopupMenu.PopupMenuSection();
+        this._options.menu.addMenuItem(this._hiddenSection);
 
         this._start = new PopupMenu.PopupImageMenuItem('Démarrer le service btsync', 'media-playback-start-symbolic');
         this._start.connect('activate', () => this._startDaemon());
@@ -294,9 +324,9 @@ class BtsyncToggle extends QuickMenuToggle {
     }
 
     _askCalibration() {
-        const enabled = (this._status?.outputs ?? []).filter(o => o.enabled && o.node_state);
+        const enabled = (this._status?.outputs ?? []).filter(o => o.enabled && o.sink);
         if (enabled.length < 2) {
-            Main.notify('btsync', 'Il faut au moins deux sorties actives dans le groupe pour calibrer.');
+            Main.notify('btsync', 'Il faut au moins deux sorties activées et connectées pour calibrer.');
             return;
         }
         const dialog = new ModalDialog.ModalDialog({styleClass: 'btsync-dialog'});
@@ -304,27 +334,59 @@ class BtsyncToggle extends QuickMenuToggle {
             title: 'Recalibrer la synchro',
             description:
                 `Sorties mesurées : ${enabled.map(o => o.name).join(', ')}.\n\n` +
-                '• Sortez les écouteurs de vos oreilles et posez-les près du PC, comme les enceintes.\n' +
+                '• Sortez les écouteurs de vos oreilles et posez-les près du micro, comme les enceintes.\n' +
                 '• Des « tchirps » vont jouer environ 20 secondes, à votre volume actuel.\n' +
-                '• Le micro interne du PC écoute ; restez silencieux.\n\n' +
+                '• Le micro choisi ci-dessous écoute ; restez silencieux.\n\n' +
                 'Si la mesure n’est pas fiable, rien n’est modifié.',
         }));
+        // Choix du micro : sources du mixeur, sans les micros Bluetooth (mode appel HFP).
+        const mics = this._mixer.get_sources()
+            .filter(m => !m.get_name().startsWith('bluez_') && !m.get_name().endsWith('.monitor'));
+        let mic = mics.find(m => m.get_name() === this._prefs.calib_mic) ??
+            mics.find(m => m.get_name().startsWith('alsa_input.pci')) ?? mics[0] ?? null;
+        if (mics.length > 1) {
+            const box = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL, style_class: 'btsync-mics'});
+            box.add_child(new St.Label({text: 'Micro utilisé pour la mesure :', style_class: 'btsync-mics-title'}));
+            const buttons = [];
+            for (const m of mics) {
+                const b = new St.Button({
+                    label: m.get_description() || m.get_name(),
+                    style_class: 'button btsync-mic', toggle_mode: true, can_focus: true, x_expand: true,
+                    checked: m === mic,
+                });
+                b.connect('clicked', () => {
+                    mic = m;
+                    for (const o of buttons)
+                        o.checked = o === b;
+                });
+                buttons.push(b);
+                box.add_child(b);
+            }
+            dialog.contentLayout.add_child(box);
+        }
         dialog.addButton({label: 'Annuler', action: () => dialog.close(), key: Clutter.KEY_Escape});
         dialog.addButton({
             label: 'Lancer la mesure',
             default: true,
             action: () => {
                 dialog.close();
-                this._runCalibration();
+                if (mic) {
+                    this._prefs.calib_mic = mic.get_name();
+                    saveUiPrefs(this._prefs);
+                }
+                this._runCalibration(mic?.get_name() ?? null);
             },
         });
         dialog.open();
     }
 
-    _runCalibration() {
+    _runCalibration(mic = null) {
         if (this._calibrating)
             return;
-        this._calibrating = runBtsync(['calibrate', '--apply', '--warmup', '8', '--reps', '8'], (ok, out) => {
+        const args = ['calibrate', '--apply', '--force', '--warmup', '8', '--reps', '8'];
+        if (mic)
+            args.push('--mic', mic);
+        this._calibrating = runBtsync(args, (ok, out) => {
             this._calibrating = null;
             const [title, body] = summarizeCalibration(ok, out);
             Main.notify(title, body);
@@ -358,37 +420,42 @@ class BtsyncToggle extends QuickMenuToggle {
             this.subtitle = `${grouped.length} sortie${grouped.length > 1 ? 's' : ''} · ${fmtMs(s.announced_latency_ms)}`;
 
         this._start.visible = !s;
-        this._keepAlive.visible = !!s;
-        this._manual.visible = !!s;
-        this._le.visible = !!s;
-        if (s) {
-            const mode = this._held('le', s.le_mode || 'auto');
-            const names = {auto: 'auto', force: 'forcé', off: 'désactivé'};
-            this._le.label.text = `LE Audio : ${names[mode] ?? mode}` +
-                (s.pc_le_audio ? '' : ' (PC non compatible)');
-            for (const [m, it] of Object.entries(this._leItems))
-                it.setOrnament(m === mode ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE);
-            this._leItems.force.setSensitive(!!s.pc_le_audio);
-            this._leItems.force.label.text = s.pc_le_audio ? 'Forcé (LE Audio uniquement)'
-                : 'Forcé : impossible, Bluetooth du PC < 5.2';
-        }
-        this._calibrate.visible = !!s;
+        this._options.visible = !!s;
+        this._le.visible = !!s?.pc_le_audio;
+        if (s?.pc_le_audio)
+            this._le.setToggleState(this._held('le', s.le_mode || 'auto') !== 'off');
         this._calibrate.setSensitive(!this._calibrating);
         this._keepAlive.setToggleState(this._held('keepalive', !!s?.keep_alive));
+        // Ligne d'aide seulement quand elle sert : tuile inactive, ou service arrêté.
+        this._info.visible = !(s && this.checked);
         this._info.label.text = s
-            ? (this.checked ? 'Sortie son actuelle : toutes les sorties ci-dessus'
-                : 'Cliquez sur la tuile pour jouer sur toutes les sorties')
+            ? 'Cliquez sur la tuile pour jouer sur toutes les sorties'
             : 'Le service se lance aussi automatiquement à la connexion s’il est installé.';
 
         // Reconstruire la liste seulement si elle a changé (sinon le menu ouvert clignote).
-        const sig = JSON.stringify([!!this._prefs.manual_offset, outs.map(o => [o.label, o.name, o.enabled, o.codec,
+        const hidden = this._prefs.hidden ?? {};
+        const sig = JSON.stringify([!!this._prefs.manual_offset, hidden, outs.map(o => [o.label, o.name, o.enabled, o.codec,
+            (o.codecs ?? []).map(c => [c.profile, c.active]),
             Math.round(o.total_latency_ms ?? -1), Math.round(o.offset_ms ?? 0), o.latency_source])]);
         if (sig === this._outputsSig)
             return;
         this._outputs.removeAll();
-        for (const o of outs) {
+        this._rebuildHidden(hidden);
+        this._rebuildCodecs(outs);
+        const visible = outs.filter(o => !(o.label in hidden));
+        for (const o of visible) {
           try {
             const item = stayOpen(new PopupMenu.PopupSwitchMenuItem(o.name, o.enabled));
+            const hide = new St.Button({
+                label: 'Masquer', style_class: 'button btsync-hide-button', can_focus: true,
+                y_align: Clutter.ActorAlign.CENTER, accessible_name: `Masquer ${o.name}`, visible: false,
+            });
+            hide.connect('clicked', () => this._hide(o));
+            revealOnRightClick(item, hide);
+            if (item._statusBin)
+                item.insert_child_below(hide, item._statusBin);
+            else
+                item.add_child(hide);
             const source = {
                 'filaire': 'filaire', 'le-audio': 'LE Audio', 'delay-report': 'annoncée',
                 'calibrée': 'calibrée', 'estimée': 'estimée',
@@ -413,8 +480,69 @@ class BtsyncToggle extends QuickMenuToggle {
           }
         }
         this._outputsSig = sig; // seulement une fois la liste construite
-        if (s && outs.length === 0)
-            this._outputs.addMenuItem(new PopupMenu.PopupMenuItem('Aucune sortie détectée', {reactive: false}));
+        if (s && visible.length === 0) {
+            this._outputs.addMenuItem(new PopupMenu.PopupMenuItem(
+                outs.length ? 'Toutes les sorties sont masquées (voir Options)' : 'Aucune sortie détectée',
+                {reactive: false}));
+        }
+    }
+
+    /** Masque une sortie : elle quitte la liste, et le groupe pour ne pas jouer sans contrôle. */
+    _hide(o) {
+        this._prefs.hidden = {...this._prefs.hidden ?? {}, [o.label]: o.name};
+        saveUiPrefs(this._prefs);
+        if (this._held(`out:${o.label}`, o.enabled)) {
+            this._hold(`out:${o.label}`, false);
+            this._command(['disable', o.label]);
+        }
+        this._outputsSig = null;
+        this._sync();
+    }
+
+    _unhide(label) {
+        const hidden = {...this._prefs.hidden ?? {}};
+        delete hidden[label];
+        this._prefs.hidden = hidden;
+        saveUiPrefs(this._prefs);
+        this._outputsSig = null;
+        this._sync();
+    }
+
+    /** Section « Codec Bluetooth » des Options : un choix par appareil qui en propose plusieurs. */
+    _rebuildCodecs(outs) {
+        this._codecSection.removeAll();
+        const bt = outs.filter(o => (o.codecs ?? []).length > 1);
+        for (const o of bt) {
+            this._codecSection.addMenuItem(new PopupMenu.PopupSeparatorMenuItem(`Codec · ${o.name}`));
+            const held = this._held(`codec:${o.label}`, o.codecs.find(c => c.active)?.profile ?? null);
+            for (const c of o.codecs) {
+                const item = clickStayOpen(new PopupMenu.PopupMenuItem(c.codec), () => {
+                    if (c.profile === held)
+                        return;
+                    this._hold(`codec:${o.label}`, c.profile);
+                    this._command(['codec', o.label, c.profile]);
+                    this._outputsSig = null;
+                    this._sync();
+                });
+                item.setOrnament(c.profile === held ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE);
+                this._codecSection.addMenuItem(item);
+            }
+        }
+    }
+
+    /** Section « Sorties masquées » des Options (vide et invisible s'il n'y en a pas). */
+    _rebuildHidden(hidden) {
+        this._hiddenSection.removeAll();
+        const entries = Object.entries(hidden);
+        if (entries.length === 0)
+            return;
+        this._hiddenSection.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('Sorties masquées'));
+        for (const [label, name] of entries) {
+            const item = clickStayOpen(new PopupMenu.PopupImageMenuItem(name, 'view-reveal-symbolic'),
+                () => this._unhide(label));
+            item.accessible_name = `Afficher ${name}`;
+            this._hiddenSection.addMenuItem(item);
+        }
     }
 
     /** Réglage manuel du décalage : « + » = l'appareil joue plus tôt (les autres attendent). */

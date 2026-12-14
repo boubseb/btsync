@@ -12,8 +12,9 @@
 //!   btsync outputs               # J2 : sorties possibles (Bluetooth + filaires) et leur état
 //!   btsync enable|disable SORTIE # J2 : ajoute / retire une sortie du groupe
 //!   btsync le auto|force|off      # LE Audio : auto si PC + écouteurs le gèrent ; force (PC ≥ 5.2)
+//!   btsync codec SORTIE CODEC    # Bluetooth : codec A2DP (SBC, SBC-XQ, AAC…) de l'appareil
 //!   btsync keepalive on|off      # J3 : liaisons Bluetooth jamais suspendues (latence stable)
-//!   btsync calibrate [--apply] [--ref SORTIE] [--warmup S] [--reps N] [--force]
+//!   btsync calibrate [--apply] [--ref SORTIE] [--mic SOURCE] [--warmup S] [--reps N] [--force]
 //!                                # J3 : mesure au micro l'écart entre sorties ; --apply enregistre
 //!
 //! Pour chaque adaptateur on indique s'il peut faire du LE Audio (unicast et broadcast/Auracast),
@@ -609,7 +610,8 @@ fn main() {
                 .unwrap_or(calib::DEFAULT_WARMUP_S);
             let reps = args.iter().position(|a| a == "--reps").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok());
             let force = args.iter().any(|a| a == "--force");
-            if let Err(e) = calib::run(apply, reference, warmup, reps, force) {
+            let mic = args.iter().position(|a| a == "--mic").and_then(|i| args.get(i + 1)).cloned();
+            if let Err(e) = calib::run(apply, reference, mic, warmup, reps, force) {
                 die(e);
             }
             return;
@@ -628,6 +630,16 @@ fn main() {
             };
             match daemon::set_offset(who, ms) {
                 Ok(key) => println!("offset {ms} ms enregistré pour {key}"),
+                Err(e) => die(e),
+            }
+            return;
+        }
+        Some("codec") => {
+            let (Some(who), Some(codec)) = (args.get(1), args.get(2)) else {
+                die("usage : btsync codec SORTIE CODEC   (ex. btsync codec galaxy aac ; voir btsync status)");
+            };
+            match daemon::set_codec(who, codec) {
+                Ok(msg) => println!("{msg}"),
                 Err(e) => die(e),
             }
             return;
