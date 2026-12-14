@@ -90,6 +90,24 @@ function runBtsync(args, done = () => {}) {
     }
 }
 
+/**
+ * Interrupteur qui bascule sans fermer le menu : par défaut GNOME ferme les Paramètres
+ * rapides à chaque clic sur un élément, ce qui oblige à rouvrir pour régler la suite.
+ */
+function stayOpen(item) {
+    item.activate = function () {
+        if (this._switch?.mapped)
+            this.toggle();
+    };
+    return item;
+}
+
+/** Élément cliquable qui exécute `fn` sans fermer le menu. */
+function clickStayOpen(item, fn) {
+    item.activate = () => fn();
+    return item;
+}
+
 function fmtMs(v) {
     return v === null || v === undefined ? '–' : `${Math.round(v)} ms`;
 }
@@ -139,7 +157,7 @@ class BtsyncToggle extends QuickMenuToggle {
         this.menu.addMenuItem(this._outputs);
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-        this._keepAlive = new PopupMenu.PopupSwitchMenuItem('Liaisons toujours actives', false);
+        this._keepAlive = stayOpen(new PopupMenu.PopupSwitchMenuItem('Liaisons toujours actives', false));
         this._keepAlive.connect('toggled', (_i, on) => {
             this._hold('keepalive', on);
             this._command(['keepalive', on ? 'on' : 'off']);
@@ -151,8 +169,7 @@ class BtsyncToggle extends QuickMenuToggle {
         this._leItems = {};
         for (const [mode, text] of [['auto', 'Automatique (si PC et écouteurs le gèrent)'],
             ['force', 'Forcé (LE Audio uniquement)'], ['off', 'Désactivé (Bluetooth classique)']]) {
-            const it = new PopupMenu.PopupMenuItem(text);
-            it.connect('activate', () => {
+            const it = clickStayOpen(new PopupMenu.PopupMenuItem(text), () => {
                 this._hold('le', mode);
                 this._command(['le', mode]);
                 this._sync();
@@ -162,7 +179,7 @@ class BtsyncToggle extends QuickMenuToggle {
         }
         this.menu.addMenuItem(this._le);
 
-        this._manual = new PopupMenu.PopupSwitchMenuItem('Réglage manuel du décalage', !!this._prefs.manual_offset);
+        this._manual = stayOpen(new PopupMenu.PopupSwitchMenuItem('Réglage manuel du décalage', !!this._prefs.manual_offset));
         this._manual.connect('toggled', (_i, on) => {
             this._prefs.manual_offset = on;
             saveUiPrefs(this._prefs);
@@ -371,7 +388,7 @@ class BtsyncToggle extends QuickMenuToggle {
         this._outputs.removeAll();
         for (const o of outs) {
           try {
-            const item = new PopupMenu.PopupSwitchMenuItem(o.name, o.enabled);
+            const item = stayOpen(new PopupMenu.PopupSwitchMenuItem(o.name, o.enabled));
             const source = {
                 'filaire': 'filaire', 'le-audio': 'LE Audio', 'delay-report': 'annoncée',
                 'calibrée': 'calibrée', 'estimée': 'estimée',
