@@ -1,0 +1,8 @@
+{
+  "uuid": "btsync@local",
+  "name": "btsync",
+  "description": "Synchronise plusieurs sorties audio (Bluetooth, haut-parleurs, jack) depuis les Paramètres rapides : choix des sorties, recalibration, maintien des liaisons.",
+  "shell-version": ["50"],
+  "session-modes": ["user"],
+  "version": 1
+}

@@ -1,0 +1,23 @@
+.btsync-info {
+  font-size: 0.85em;
+  color: rgba(255, 255, 255, 0.6);
+}
+
+.btsync-dialog .message-dialog-description {
+  text-align: left;
+}
+
+.btsync-offset {
+  spacing: 6px;
+  padding-left: 28px;
+}
+
+.btsync-offset-button {
+  padding: 2px 8px;
+  min-width: 0;
+}
+
+.btsync-offset-value {
+  min-width: 64px;
+  text-align: center;
+}

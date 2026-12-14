@@ -1,0 +1,24 @@
+# btsyncd — synchronisation audio de plusieurs sorties Bluetooth (et filaires) via PipeWire.
+#
+# Installation (utilisateur, sans sudo) :
+#   cargo install --path . --root ~/.local
+#   cp packaging/btsyncd.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now btsyncd
+# Journal :  journalctl --user -u btsyncd -f        État :  btsync status
+
+[Unit]
+Description=btsync : synchronisation des sorties audio Bluetooth
+After=pipewire.service wireplumber.service
+Wants=pipewire.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/btsync daemon
+Restart=on-failure
+RestartSec=2
+# Le démon arrête lui-même ses processus pipewire enfants (PR_SET_PDEATHSIG) :
+# à l'arrêt, tous les nœuds btsync disparaissent et WirePlumber revient au sink par défaut.
+KillMode=control-group
+
+[Install]
+WantedBy=default.target
